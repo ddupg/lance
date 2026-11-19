@@ -7,7 +7,6 @@ use lance_index::scalar::fmindex::FMIndexScalarIndex;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::{BuiltinIndexType, CreatedIndex, OldIndexDataFilter, ScalarIndexParams};
 use lance_table::format::IndexMetadata;
-use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 use super::segment_merge::{SegmentMerge, downcast_sources, open_dyn_sources};
@@ -40,13 +39,13 @@ pub(in crate::index) async fn open_and_merge_segments(
 pub(in crate::index) async fn merge_segments(
     dataset: &Dataset,
     segments: Vec<IndexMetadata>,
-    dataset_version: u64,
+    refresh: &super::merge::MergeRefresh,
     has_remapped_coverage: bool,
     staged: Option<&StagedRemappingPlans>,
 ) -> Result<IndexMetadata> {
     let merge = SegmentMerge::new(dataset, "FMIndex", &segments)?;
     let live_fragments = &dataset.table_state.fragment_bitmap;
-    let mut fragment_bitmap = RoaringBitmap::new();
+    let mut fragment_bitmap = refresh.fragments();
     let mut sources = Vec::with_capacity(segments.len());
     let mut filters = Vec::with_capacity(segments.len());
     let mut needs_tagged_translation = false;
@@ -81,6 +80,7 @@ pub(in crate::index) async fn merge_segments(
     // Returning the staged UUID is safe only if the lifecycle never touched
     // its provenance and every covered fragment still exists.
     if segments.len() == 1
+        && refresh.is_empty()
         && staged.is_none()
         && !has_remapped_coverage
         && !fragment_bitmap.is_empty()
@@ -89,7 +89,7 @@ pub(in crate::index) async fn merge_segments(
         return Ok(segments[0].clone());
     }
 
-    let (uuid, created, dataset_version) = if needs_tagged_translation {
+    let (uuid, created) = if needs_tagged_translation || !refresh.is_empty() {
         let uuid = Uuid::new_v4();
         // The FMIndex reader cannot translate tagged addresses yet. Preserve
         // the staged build API's ability to merge this derived coverage by
@@ -105,7 +105,7 @@ pub(in crate::index) async fn merge_segments(
             noop_progress(),
         )
         .await?;
-        (uuid, created, dataset.manifest.version)
+        (uuid, created)
     } else {
         let (uuid, store) = merge.new_store(dataset)?;
         let created = open_and_merge_segments(
@@ -118,7 +118,7 @@ pub(in crate::index) async fn merge_segments(
             staged,
         )
         .await?;
-        (uuid, created, dataset_version)
+        (uuid, created)
     };
-    Ok(merge.build_metadata(uuid, dataset_version, fragment_bitmap, created))
+    Ok(merge.build_metadata(uuid, fragment_bitmap, created))
 }
