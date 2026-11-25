@@ -22,7 +22,6 @@ use lance_core::memory::{ObservedOperation, OperationScope};
 use lance_core::utils::tokio::with_compute_concurrency;
 use lance_index::pb::JsonIndexDetails;
 use lance_index::scalar::bloomfilter::read_bloomfilter_zone_fragments;
-use lance_index::scalar::index_files_to_table;
 use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::{
@@ -233,34 +232,9 @@ pub(super) async fn build_index_metadata_from_segments(
             dataset_version,
         ) = segment.into_parts();
         let is_inverted_index = is_inverted_details_type(&index_details.type_url);
-        let finalized = if is_inverted_index {
-            let metadata = IndexMetadata {
-                uuid,
-                name: index_name.to_string(),
-                fields: fields.clone(),
-                covering_fields: covering_fields.clone(),
-                dataset_version,
-                fragment_bitmap: Some(fragment_bitmap.clone()),
-                index_details: Some(index_details.clone()),
-                index_version,
-                created_at: Some(chrono::Utc::now()),
-                base_id: None,
-                files: None,
-                clustering_id,
-                metadata: metadata.clone(),
-            };
-            crate::index::scalar::inverted::finalize_segment_files_if_needed(dataset, &metadata)
-                .await?
-        } else {
-            None
-        };
-        let mut files = match finalized {
-            Some(files) => index_files_to_table(files),
-            None => {
-                let index_dir = dataset.indices_dir().join(uuid.to_string());
-                list_index_files_with_sizes(&dataset.table_state.object_store, &index_dir).await?
-            }
-        };
+        let index_dir = dataset.indices_dir().join(uuid.to_string());
+        let mut files =
+            list_index_files_with_sizes(&dataset.table_state.object_store, &index_dir).await?;
         files.retain(|file| file.path != super::provenance::STAGED_COVERAGE_FILE);
         for file in &mut files {
             if let Some(&(expected_size, meta_size)) = file_metadata_sizes.get(&file.path)

@@ -1499,15 +1499,10 @@ pub async fn as_legacy_row_id_fts_segment(
         .map(|params| serde_json::from_str::<InvertedIndexParams>(params))
         .transpose()?
         .unwrap_or_default();
-    let mut segment = lance_table::format::IndexMetadata {
+    // The rewrite changed the files on disk, so refresh their recorded sizes.
+    Ok(lance_table::format::IndexMetadata {
         index_version: InvertedIndexPlugin::legacy_index_version(&params) as i32,
+        files: Some(index_files_to_table(store.list_files_with_sizes().await?)),
         ..segment
-    };
-    // The rewrite changed the files on disk, so any recorded sizes are stale.
-    if let Some(files) =
-        crate::index::scalar::inverted::finalize_segment_files_if_needed(dataset, &segment).await?
-    {
-        segment.files = Some(index_files_to_table(files));
-    }
-    Ok(segment)
+    })
 }
