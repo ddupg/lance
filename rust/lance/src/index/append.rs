@@ -2358,7 +2358,11 @@ async fn merge_indices_impl<'a>(
                         removed_segment.index_version as u32,
                         files,
                     ),
-                    removed_segment.dataset_version,
+                    super::provenance::vector_merge_version(
+                        &dataset,
+                        std::iter::once(removed_segment),
+                    )
+                    .await?,
                 ))
             } else {
                 let mut frag_bitmap = base_unindexed_bitmap.clone();
@@ -2405,11 +2409,6 @@ async fn merge_indices_impl<'a>(
                 .await?;
 
                 let removed_indices = old_indices[old_indices.len() - indices_merged..].to_vec();
-                let new_dataset_version = removed_indices
-                    .iter()
-                    .map(|index| index.dataset_version)
-                    .min()
-                    .unwrap_or(dataset.manifest.version);
                 // Metadata must come from an actual merge source. Older incompatible
                 // segments outside the selected suffix may describe a different model.
                 let (reference_metadata, reference_index) =
@@ -2430,9 +2429,22 @@ async fn merge_indices_impl<'a>(
                 }
                 // Tagged histories need the source IDs for translation. Legacy IVF_PQ
                 // copies retired row addresses, so its bitmap must still reserve those IDs.
-                if tagged_coverage.is_none() && !reference_index.as_any().is::<IVFIndex>() {
-                    frag_bitmap &= dataset.table_state.fragment_bitmap.as_ref();
-                }
+                let new_dataset_version = if reference_index.as_any().is::<IVFIndex>() {
+                    removed_indices
+                        .iter()
+                        .map(|index| index.dataset_version)
+                        .min()
+                        .unwrap_or(dataset.manifest.version)
+                } else {
+                    if tagged_coverage.is_none() {
+                        frag_bitmap &= dataset.table_state.fragment_bitmap.as_ref();
+                    }
+                    super::provenance::vector_merge_version(
+                        &dataset,
+                        removed_indices.iter().copied(),
+                    )
+                    .await?
+                };
                 let index_details = removed_indices
                     .iter()
                     .rev()
@@ -4867,6 +4879,7 @@ mod tests {
         let after = dataset.load_indices_by_name("vector_idx").await.unwrap();
         assert_eq!(after.len(), 1);
         assert_ne!(after[0].uuid, before[0].uuid);
+        assert_eq!(after[0].dataset_version, before[0].dataset_version);
         assert_eq!(
             after[0].fragment_bitmap.as_ref(),
             Some(&RoaringBitmap::from_iter([0, 1]))

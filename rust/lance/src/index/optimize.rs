@@ -1832,11 +1832,7 @@ async fn merge_vector_segments(
         name: last.name.clone(),
         fields: last.fields.clone(),
         covering_fields: last.covering_fields.clone(),
-        dataset_version: inputs
-            .iter()
-            .map(|metadata| metadata.dataset_version)
-            .min()
-            .unwrap_or(dataset.manifest.version),
+        dataset_version: super::provenance::vector_merge_version(dataset, inputs.iter()).await?,
         // Split plans exclude legacy writers and tagged histories. The writer
         // drops postings from fragments retired at the plan's read version.
         fragment_bitmap: Some(covered_fragments & dataset.table_state.fragment_bitmap.as_ref()),
@@ -1911,11 +1907,32 @@ pub async fn commit_optimize_indices(
     let planned = dataset_at_version(dataset, read_version).await?;
     let mut results = results;
     for result in &mut results {
+        let claimed = result
+            .segment
+            .fragment_bitmap
+            .as_ref()
+            .map(RoaringBitmap::len);
         super::provenance::normalize_staged_coverage(
             &planned,
             std::slice::from_mut(&mut result.segment),
         )
         .await?;
+        // At the plan's own snapshot a replacement must still account for
+        // every live fragment it claimed before we remove the old segments.
+        if !result.replaces.is_empty()
+            && segment_has_vector_details(&result.segment)
+            && result
+                .segment
+                .fragment_bitmap
+                .as_ref()
+                .map(RoaringBitmap::len)
+                != claimed
+        {
+            return Err(Error::invalid_input(format!(
+                "Cannot verify coverage for vector segment {} at planned version {read_version}; replan before committing",
+                result.segment.uuid,
+            )));
+        }
     }
     if options.max_rows_to_upgrade.is_some() {
         // An upgrade rebuilds a segment within its index version; a raise
@@ -2606,11 +2623,24 @@ mod tests {
         assert_eq!(task_groups(&plan), vec![(0, vec![6])]);
     }
 
+    #[rstest::rstest]
+    #[case::local(false)]
+    #[case::shallow_clone(true)]
     #[tokio::test]
-    async fn test_vector_folds_old_segments_in_merge() {
+    async fn test_vector_folds_old_segments_in_merge(#[case] shallow: bool) {
         let test_dir = TempStrDir::default();
         let mut dataset = write_dataset(&test_dir, 1000, 500).await;
         create_vector_index(&mut dataset).await;
+        let clone_dir = TempStrDir::default();
+        let test_dir = if shallow {
+            dataset = dataset
+                .shallow_clone(clone_dir.as_str(), dataset.version_id(), None)
+                .await
+                .unwrap();
+            clone_dir
+        } else {
+            test_dir
+        };
         append(&mut dataset, 250, 250).await; // fragment 2
         dataset
             .optimize_indices(&OptimizeOptions::append())
@@ -2634,6 +2664,9 @@ mod tests {
         assert_eq!(task_groups(&plan), vec![(0, vec![3, 4])]);
         assert_eq!(plan.tasks[0].old_segments.len(), 2);
         assert!(plan.merges[0].old_segments.is_empty());
+        let single = execute_plan(&dataset, &plan).await;
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].segment.dataset_version, plan.read_version);
 
         let options = OptimizeOptions::merge(2).max_rows_per_task(Some(250));
         let plan = plan_optimize_indices(&dataset, &options).await.unwrap();
@@ -2642,10 +2675,43 @@ mod tests {
         assert_eq!(plan.merges.len(), 1);
         assert_eq!(plan.merges[0].old_segments.len(), 2);
 
+        let plan: OptimizeIndicesPlan =
+            serde_json::from_slice(&serde_json::to_vec(&plan).unwrap()).unwrap();
+        assert_eq!(plan.merges[0].old_segments[0].base_id.is_some(), shallow);
+        assert_eq!(plan.merges[0].old_segments[1].base_id, None);
+        let dataset = Dataset::open(&test_dir).await.unwrap();
         let merged = execute_plan(&dataset, &plan).await;
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].segment.dataset_version, plan.read_version);
+        for result in single.iter().chain(&merged) {
+            let receipt = dataset
+                .indices_dir()
+                .join(result.segment.uuid.to_string())
+                .join(super::super::provenance::STAGED_COVERAGE_FILE);
+            assert!(
+                !dataset
+                    .table_state
+                    .object_store
+                    .exists(&receipt)
+                    .await
+                    .unwrap()
+            );
+        }
         let saved = serde_json::to_vec(&merged).unwrap();
         let merged: Vec<IndexSegmentResult> = serde_json::from_slice(&saved).unwrap();
         let mut dataset = Dataset::open(&test_dir).await.unwrap();
+        if shallow {
+            let mut unverified = merged.clone();
+            unverified[0].segment.dataset_version = plan.merges[0].old_segments[0].dataset_version;
+            let error = commit_optimize_indices(&mut dataset, unverified, &options)
+                .await
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("Cannot verify coverage"),
+                "{error}"
+            );
+            assert_eq!(dataset.version_id(), plan.read_version);
+        }
         commit_optimize_indices(&mut dataset, merged, &options)
             .await
             .unwrap();

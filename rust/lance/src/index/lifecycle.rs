@@ -421,9 +421,9 @@ impl Dataset {
         // addresses land in the current fragment space and the coverage has to
         // follow them.
         //
-        // Vector is exempt because its merge cannot remap: it hands the segments
-        // to the distributed file merger with an object store and a directory,
-        // reaching no dataset and so no reuse index.
+        // Vector merge uses the dataset to resolve source files, but copies
+        // stored row addresses without applying the fragment reuse index.
+        // Its coverage must stay in the same address space.
         //
         // Staged segments are unknown to the snapshot plan: on a tagged table
         // they are planned here as one group and every open below uses that
@@ -474,7 +474,38 @@ impl Dataset {
             }
         }
 
-        let merged_dataset_version = if all_rtree || covered_fts || has_remapped_source_coverage {
+        let merged_dataset_version = if all_vector && source_segments.len() > 1 {
+            let version =
+                super::provenance::vector_merge_version(self, source_segments.iter()).await?;
+            if version == self.version_id() && source_dataset_version < version {
+                // There is no later historical pruning for a current-version
+                // result. Filter retired fragments before copying their rows.
+                for source in &mut source_segments {
+                    if let Some(coverage) = &mut source.fragment_bitmap {
+                        *coverage &= self.fragment_bitmap().as_ref();
+                    }
+                }
+            } else if version < self.version_id()
+                && source_segments.iter().any(|s| s.base_id.is_some())
+            {
+                // A clone cannot publish a pinned result outside its history.
+                // Fail before writing files that would lose coverage on commit.
+                match self.checkout_version(version).await {
+                    Ok(_) => {}
+                    Err(
+                        Error::DatasetNotFound { .. }
+                        | Error::NotFound { .. }
+                        | Error::VersionNotFound { .. },
+                    ) => {
+                        return Err(Error::not_supported(format!(
+                            "Vector merge requires unavailable source version {version} for pending overlays or fragment reuse. Rebuild the affected segments from the current snapshot."
+                        )));
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            version
+        } else if all_rtree || covered_fts || has_remapped_source_coverage {
             self.manifest.version
         } else {
             source_dataset_version

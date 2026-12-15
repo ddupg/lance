@@ -75,6 +75,9 @@ use lance_index::vector::bq::builder::RabitQuantizer;
 use lance_index::vector::bq::storage::{
     RABIT_METADATA_KEY, RabitQuantizationMetadata, RabitQuantizationStorage,
 };
+use lance_index::vector::distributed::index_merger::{
+    VectorMergeSource, merge_vector_auxiliary_files,
+};
 use lance_index::vector::flat::index::{FlatBinQuantizer, FlatIndex, FlatMetadata, FlatQuantizer};
 use lance_index::vector::flat::storage::{FLAT_COLUMN, FlatBinStorage, FlatFloatStorage};
 use lance_index::vector::hnsw::HnswMetadata;
@@ -2812,6 +2815,14 @@ pub(crate) async fn merge_segments(
     dataset: &Dataset,
     segments: Vec<TableIndexMetadata>,
 ) -> Result<TableIndexMetadata> {
+    merge_segments_with_progress(dataset, segments, lance_index::progress::noop_progress()).await
+}
+
+async fn merge_segments_with_progress(
+    dataset: &Dataset,
+    segments: Vec<TableIndexMetadata>,
+    progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
+) -> Result<TableIndexMetadata> {
     let mut row_filters = Vec::with_capacity(segments.len());
     let no_deleted_fragments = RoaringBitmap::new();
     for segment in &segments {
@@ -2834,14 +2845,7 @@ pub(crate) async fn merge_segments(
             })?,
         );
     }
-    merge_segments_inner(
-        dataset.table_state.object_store.as_ref(),
-        &dataset.indices_dir(),
-        segments,
-        Some(row_filters),
-        lance_index::progress::noop_progress(),
-    )
-    .await
+    merge_segments_inner(dataset, segments, Some(row_filters), progress).await
 }
 
 /// Merge staging segments whose remap already removed rows not owned by each
@@ -2851,8 +2855,7 @@ pub(crate) async fn merge_remapped_segments(
     segments: Vec<TableIndexMetadata>,
 ) -> Result<TableIndexMetadata> {
     merge_segments_inner(
-        dataset.table_state.object_store.as_ref(),
-        &dataset.indices_dir(),
+        dataset,
         segments,
         None,
         lance_index::progress::noop_progress(),
@@ -2860,43 +2863,8 @@ pub(crate) async fn merge_remapped_segments(
     .await
 }
 
-/// Merge one caller-defined group of source segments into a single segment and
-/// report progress through the provided callback.
-#[cfg(test)]
-pub(crate) async fn merge_segments_with_progress(
-    object_store: &ObjectStore,
-    indices_dir: &Path,
-    segments: Vec<TableIndexMetadata>,
-    progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
-) -> Result<TableIndexMetadata> {
-    let row_filters = segments
-        .iter()
-        .map(|segment| {
-            let to_keep = segment.fragment_bitmap.clone().ok_or_else(|| {
-                Error::index(format!(
-                    "Segment '{}' is missing fragment coverage",
-                    segment.uuid
-                ))
-            })?;
-            Ok(lance_index::scalar::OldIndexDataFilter::Fragments {
-                to_keep,
-                to_remove: RoaringBitmap::new(),
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    merge_segments_inner(
-        object_store,
-        indices_dir,
-        segments,
-        Some(row_filters),
-        progress,
-    )
-    .await
-}
-
 async fn merge_segments_inner(
-    object_store: &ObjectStore,
-    indices_dir: &Path,
+    dataset: &Dataset,
     segments: Vec<TableIndexMetadata>,
     row_filters: Option<Vec<lance_index::scalar::OldIndexDataFilter>>,
     progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
@@ -2941,14 +2909,12 @@ async fn merge_segments_inner(
 
     let index_version = infer_source_index_version(&segments)?;
     let segment_uuid = Uuid::new_v4();
-    let final_dir = indices_dir.clone().join(segment_uuid.to_string());
+    let final_dir = dataset.indices_dir().join(segment_uuid.to_string());
     let files = merge_segments_to_dir(
-        object_store,
-        indices_dir,
+        dataset,
         &final_dir,
         &segments,
         row_filters.as_deref(),
-        None,
         progress,
     )
     .await?;
@@ -2967,20 +2933,15 @@ async fn merge_segments_inner(
     Ok(merged_segment)
 }
 
-/// Merge the selected input segments into `final_dir`.
-///
-/// The caller defines the source segment group explicitly. This helper reads
-/// those input segments directly from `indices/<segment_uuid>/` and writes the
-/// merged auxiliary/index files into `final_dir`.
+/// Read each input from its own base and write the merged files to the current dataset.
 async fn merge_segments_to_dir(
-    object_store: &ObjectStore,
-    indices_dir: &Path,
+    dataset: &Dataset,
     final_dir: &Path,
     segments: &[TableIndexMetadata],
     row_filters: Option<&[lance_index::scalar::OldIndexDataFilter]>,
-    _requested_index_type: Option<IndexType>,
     progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
 ) -> Result<Vec<IndexFile>> {
+    let object_store = dataset.table_state.object_store.as_ref();
     reset_final_segment_dir(object_store, final_dir).await?;
 
     debug_assert!(
@@ -2988,50 +2949,29 @@ async fn merge_segments_to_dir(
         "merge helper should only be used for multi-source groups"
     );
 
-    let aux_paths = segments
-        .iter()
-        .map(|segment| {
-            indices_dir
-                .clone()
-                .join(segment.uuid.to_string())
-                .join(INDEX_AUXILIARY_FILE_NAME)
-        })
-        .collect::<Vec<_>>();
-    let source_index_paths = segments
-        .iter()
-        .map(|segment| {
-            indices_dir
-                .clone()
-                .join(segment.uuid.to_string())
-                .join(INDEX_FILE_NAME)
-        })
-        .collect::<Vec<_>>();
-    let auxiliary_file = if let Some(row_filters) = row_filters {
-        lance_index::vector::distributed::index_merger::merge_partial_vector_auxiliary_files_with_row_filters(
-            object_store,
-            &aux_paths,
-            final_dir,
-            row_filters,
-            progress.clone(),
-        )
-        .await?
-    } else {
-        lance_index::vector::distributed::index_merger::merge_partial_vector_auxiliary_files(
-            object_store,
-            &aux_paths,
-            final_dir,
-            progress.clone(),
-        )
-        .await?
-    };
-    let index_file = write_root_vector_index_from_auxiliary(
+    // A shallow clone can mix inherited and local segments. Keep their order
+    // so that each ownership filter still applies to the corresponding file.
+    let mut files = Vec::with_capacity(segments.len());
+    for segment in segments {
+        let store = dataset.object_store_for_index(segment).await?;
+        let path = dataset
+            .indice_files_dir(segment)?
+            .join(segment.uuid.to_string())
+            .join(INDEX_AUXILIARY_FILE_NAME);
+        files.push((store, path));
+    }
+    let sources = VectorMergeSource::from_files(files);
+    let auxiliary_file = merge_vector_auxiliary_files(
         object_store,
+        &sources,
         final_dir,
-        None,
-        &source_index_paths,
+        row_filters,
         progress.clone(),
     )
     .await?;
+    let index_file =
+        write_root_vector_index_from_auxiliary(object_store, final_dir, None, &sources, progress)
+            .await?;
 
     Ok(vec![auxiliary_file, index_file])
 }
@@ -3061,7 +3001,7 @@ async fn write_root_vector_index_from_auxiliary(
     object_store: &ObjectStore,
     index_dir: &Path,
     requested_index_type: Option<IndexType>,
-    centroid_source_index_paths: &[Path],
+    sources: &[VectorMergeSource],
     progress: Arc<dyn lance_index::progress::IndexBuildProgress>,
 ) -> Result<IndexFile> {
     let aux_path = index_dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
@@ -3098,21 +3038,10 @@ async fn write_root_vector_index_from_auxiliary(
     // If the unified IVF metadata does not contain centroids, try to source them
     // from one of the shard index files that fed this merge.
     if pb_ivf.centroids_tensor.is_none() {
-        for partial_index_path in centroid_source_index_paths {
-            if !object_store.exists(partial_index_path).await? {
+        for source in sources {
+            let Some(partial_reader) = source.open_index().await? else {
                 continue;
-            }
-            let fh = scheduler
-                .open_file(partial_index_path, &CachedFileSize::unknown())
-                .await?;
-            let partial_reader = V2Reader::try_open(
-                fh,
-                None,
-                Arc::default(),
-                &LanceCache::no_cache(),
-                V2ReaderOptions::default(),
-            )
-            .await?;
+            };
             let partial_meta = partial_reader.metadata();
             if let Some(ivf_idx_str) = partial_meta.file_schema.metadata.get(IVF_METADATA_KEY)
                 && let Ok(ivf_idx) = ivf_idx_str.parse::<u32>()
@@ -3153,9 +3082,7 @@ async fn write_root_vector_index_from_auxiliary(
                 distance_type: dt,
             }
         };
-    if let Some(source_hnsw_index_metadata) =
-        read_hnsw_index_metadata_from_sources(object_store, &scheduler, centroid_source_index_paths)
-            .await?
+    if let Some(source_hnsw_index_metadata) = read_hnsw_index_metadata_from_sources(sources).await?
     {
         if idx_meta.index_type.starts_with("IVF_HNSW")
             && !index_metadata_eq(&idx_meta, &source_hnsw_index_metadata)
@@ -3194,12 +3121,7 @@ async fn write_root_vector_index_from_auxiliary(
     );
 
     if is_hnsw {
-        let hnsw_params = read_hnsw_build_params_from_sources(
-            object_store,
-            &scheduler,
-            centroid_source_index_paths,
-        )
-        .await?;
+        let hnsw_params = read_hnsw_build_params_from_sources(sources).await?;
         write_hnsw_root_index_from_auxiliary(
             &mut v2_writer,
             &aux_reader,
@@ -3240,28 +3162,14 @@ async fn write_root_vector_index_from_auxiliary(
 }
 
 async fn read_hnsw_index_metadata_from_sources(
-    object_store: &ObjectStore,
-    scheduler: &Arc<ScanScheduler>,
-    source_index_paths: &[Path],
+    sources: &[VectorMergeSource],
 ) -> Result<Option<IndexMetadata>> {
     let mut index_metadata: Option<IndexMetadata> = None;
 
-    for source_index_path in source_index_paths {
-        if !object_store.exists(source_index_path).await? {
+    for source in sources {
+        let Some(reader) = source.open_index().await? else {
             continue;
-        }
-
-        let fh = scheduler
-            .open_file(source_index_path, &CachedFileSize::unknown())
-            .await?;
-        let reader = V2Reader::try_open(
-            fh,
-            None,
-            Arc::default(),
-            &LanceCache::no_cache(),
-            V2ReaderOptions::default(),
-        )
-        .await?;
+        };
         let Some(metadata_json) = reader
             .metadata()
             .file_schema
@@ -3280,7 +3188,9 @@ async fn read_hnsw_index_metadata_from_sources(
                 return Err(Error::invalid_input(format!(
                     "HNSW index metadata mismatch while merging index segments: \
                      expected {:?}, got {:?} in {}",
-                    index_metadata, metadata, source_index_path
+                    index_metadata,
+                    metadata,
+                    source.index_path()
                 )));
             }
         } else {
@@ -3296,28 +3206,14 @@ fn index_metadata_eq(left: &IndexMetadata, right: &IndexMetadata) -> bool {
 }
 
 async fn read_hnsw_build_params_from_sources(
-    object_store: &ObjectStore,
-    scheduler: &Arc<ScanScheduler>,
-    source_index_paths: &[Path],
+    sources: &[VectorMergeSource],
 ) -> Result<HnswBuildParams> {
     let mut build_params: Option<HnswBuildParams> = None;
 
-    for source_index_path in source_index_paths {
-        if !object_store.exists(source_index_path).await? {
+    for source in sources {
+        let Some(reader) = source.open_index().await? else {
             continue;
-        }
-
-        let fh = scheduler
-            .open_file(source_index_path, &CachedFileSize::unknown())
-            .await?;
-        let reader = V2Reader::try_open(
-            fh,
-            None,
-            Arc::default(),
-            &LanceCache::no_cache(),
-            V2ReaderOptions::default(),
-        )
-        .await?;
+        };
         let Some(metadata_json) = reader
             .metadata()
             .file_schema
@@ -3337,7 +3233,9 @@ async fn read_hnsw_build_params_from_sources(
                     return Err(Error::invalid_input(format!(
                         "HNSW build parameters mismatch while merging index segments: \
                          expected {:?}, got {:?} in {}",
-                        build_params, metadata.params, source_index_path
+                        build_params,
+                        metadata.params,
+                        source.index_path()
                     )));
                 }
             } else {

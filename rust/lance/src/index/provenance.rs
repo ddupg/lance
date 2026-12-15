@@ -1694,6 +1694,58 @@ pub(crate) async fn normalize_staged_coverage(
     Ok(())
 }
 
+/// Choose a version for a physical vector merge after validating its inputs
+/// against this snapshot. Direct postings with no outstanding value changes
+/// are valid here, even when the oldest input predates the clone's history.
+/// Copying postings does not apply deferred address translations or overlays.
+pub(super) async fn vector_merge_version<'a>(
+    dataset: &Dataset,
+    sources: impl Iterator<Item = &'a IndexMetadata> + Clone,
+) -> Result<u64> {
+    let current = dataset.version_id();
+    let oldest = sources
+        .clone()
+        .map(|s| s.dataset_version)
+        .min()
+        .unwrap_or(current);
+    if oldest == current {
+        return Ok(current);
+    }
+
+    if let Some(entry) = super::loading::find_frag_reuse_index_meta(dataset).await? {
+        // Tagged histories carry source bitmaps, not necessarily live addresses.
+        if entry.index_version != 0 {
+            return Ok(oldest);
+        }
+        if let Some(reuse) = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?
+            && append::fragment_reuse_affects_segments(&reuse, sources.clone())
+        {
+            return Ok(oldest);
+        }
+    }
+
+    let overlays = crate::dataset::overlay::overlaid_fragments(dataset.fragments());
+    for source in sources {
+        let Some(coverage) = &source.fragment_bitmap else {
+            return Ok(oldest);
+        };
+        // Each input may already incorporate a different set of overlays.
+        let fields = source.dependency_fields();
+        if overlays.iter().any(|(id, fragment)| {
+            coverage.contains(*id)
+                && has_overlay_newer_than(
+                    fragment,
+                    source.dataset_version,
+                    &fields,
+                    dataset.schema(),
+                )
+        }) {
+            return Ok(oldest);
+        }
+    }
+    Ok(current)
+}
+
 /// Re-register a legacy listing as source coverage when the same physical
 /// segment was registered before the rewrite and its sources still translate.
 pub(super) async fn normalize_staged_publication(

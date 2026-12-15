@@ -41,6 +41,7 @@ async fn test_segmented_optimize_rebalances_only_one_segment() {
         .collect::<HashMap<_, _>>();
     assert_eq!(before_by_fragment.len(), 2);
 
+    let read_version = dataset.version_id();
     dataset
         .optimize_indices(&OptimizeOptions::default())
         .await
@@ -62,6 +63,17 @@ async fn test_segmented_optimize_rebalances_only_one_segment() {
         .collect::<HashMap<_, _>>();
     assert_eq!(after_by_fragment.len(), 2);
 
+    for segment in &after_segments {
+        if segment.uuid == after_by_fragment[&vec![0]] {
+            assert_eq!(segment.dataset_version, read_version);
+        } else {
+            let original = before_segments
+                .iter()
+                .find(|s| s.uuid == segment.uuid)
+                .unwrap();
+            assert_eq!(segment.dataset_version, original.dataset_version);
+        }
+    }
     assert_ne!(
         before_by_fragment[&vec![0]],
         after_by_fragment[&vec![0]],

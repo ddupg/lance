@@ -20,7 +20,7 @@ use arrow_array::{Array, FixedSizeListArray, RecordBatch};
 use futures::StreamExt as _;
 use lance_arrow::DataTypeExt;
 use lance_core::{Error, ROW_ID, ROW_ID_FIELD, Result};
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -53,9 +53,11 @@ use lance_file::reader::{FileReader as V2Reader, FileReaderOptions as V2ReaderOp
 use lance_file::version::ConcreteFileVersion;
 use lance_file::versions;
 use lance_file::writer::{FileWriter as V2Writer, FileWriter, FileWriterOptions};
+use lance_io::object_store::ObjectStore;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::utils::CachedFileSize;
 use lance_linalg::distance::DistanceType;
+use object_store::path::Path;
 use prost::Message;
 use std::future::Future;
 use std::pin::Pin;
@@ -309,28 +311,88 @@ fn ivf_centroids_from_proto(ivf: &pb::Ivf) -> Result<Option<FixedSizeListArray>>
         .transpose()
 }
 
-async fn open_sibling_index_reader(
-    object_store: &lance_io::object_store::ObjectStore,
-    sched: &Arc<ScanScheduler>,
-    idx_path: &object_store::path::Path,
-) -> Result<Option<V2Reader>> {
-    if !object_store.exists(idx_path).await? {
-        return Ok(None);
+/// One auxiliary file and the storage binding used to read both files of its segment.
+///
+/// ```
+/// # use lance_index::vector::distributed::index_merger::VectorMergeSource;
+/// # use lance_io::object_store::ObjectStore;
+/// # use object_store::path::Path;
+/// # async fn example(store: std::sync::Arc<ObjectStore>) {
+/// let sources = VectorMergeSource::from_files([(store, Path::from("segment/auxiliary.idx"))]);
+/// assert_eq!(sources[0].index_path(), Path::from("segment/index.idx"));
+/// # }
+/// ```
+pub struct VectorMergeSource {
+    store: Arc<ObjectStore>,
+    scheduler: Arc<ScanScheduler>,
+    aux_path: Path,
+}
+
+impl VectorMergeSource {
+    /// Bind files in input order, sharing a scheduler only within the same store.
+    /// See [`VectorMergeSource`] for an example.
+    pub fn from_files(files: impl IntoIterator<Item = (Arc<ObjectStore>, Path)>) -> Vec<Self> {
+        let mut schedulers = HashMap::new();
+        files
+            .into_iter()
+            .map(|(store, aux_path)| {
+                // Different bases can share a URI but use different credentials or I/O settings.
+                let scheduler = schedulers.entry(Arc::as_ptr(&store)).or_insert_with(|| {
+                    ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(&store))
+                });
+                Self {
+                    store,
+                    scheduler: scheduler.clone(),
+                    aux_path,
+                }
+            })
+            .collect()
     }
 
-    let fh = sched
-        .open_file(idx_path, &CachedFileSize::unknown())
-        .await?;
-    Ok(Some(
-        V2Reader::try_open(
-            fh,
-            None,
-            Arc::default(),
-            &lance_core::cache::LanceCache::no_cache(),
-            V2ReaderOptions::default(),
-        )
-        .await?,
-    ))
+    fn single_store(store: &ObjectStore, paths: &[Path]) -> Vec<Self> {
+        let store = Arc::new(store.clone());
+        Self::from_files(paths.iter().map(|path| (store.clone(), path.clone())))
+    }
+
+    /// The sibling index file on this source's store. See [`VectorMergeSource`].
+    pub fn index_path(&self) -> Path {
+        self.aux_path
+            .parent()
+            .unwrap_or_default()
+            .join(crate::INDEX_FILE_NAME)
+    }
+
+    /// Open the sibling index when present. Some partial builds only have an auxiliary file.
+    ///
+    /// ```
+    /// # use lance_index::vector::distributed::index_merger::VectorMergeSource;
+    /// # async fn example(source: &VectorMergeSource) -> lance_core::Result<()> {
+    /// if let Some(reader) = source.open_index().await? {
+    ///     let metadata = reader.metadata();
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn open_index(&self) -> Result<Option<V2Reader>> {
+        let path = self.index_path();
+        if !self.store.exists(&path).await? {
+            return Ok(None);
+        }
+        let fh = self
+            .scheduler
+            .open_file(&path, &CachedFileSize::unknown())
+            .await?;
+        Ok(Some(
+            V2Reader::try_open(
+                fh,
+                None,
+                Arc::default(),
+                &lance_core::cache::LanceCache::no_cache(),
+                V2ReaderOptions::default(),
+            )
+            .await?,
+        ))
+    }
 }
 
 /// Initialize schema-level metadata on a writer for a given storage.
@@ -1106,13 +1168,12 @@ pub async fn merge_partial_vector_auxiliary_files(
     target_dir: &object_store::path::Path,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<lance_table::format::IndexFile> {
-    merge_partial_vector_auxiliary_files_inner(
+    merge_vector_auxiliary_files(
         object_store,
-        aux_paths,
+        &VectorMergeSource::single_store(object_store, aux_paths),
         target_dir,
         None,
         progress,
-        supports_non_transformed_read_ahead(object_store),
     )
     .await
 }
@@ -1125,35 +1186,42 @@ pub async fn merge_partial_vector_auxiliary_files_with_row_filters(
     row_filters: &[OldIndexDataFilter],
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<lance_table::format::IndexFile> {
-    if aux_paths.len() != row_filters.len() {
-        return Err(Error::invalid_input(format!(
-            "Expected one row filter per auxiliary file, got {} files and {} filters",
-            aux_paths.len(),
-            row_filters.len()
-        )));
-    }
-    merge_partial_vector_auxiliary_files_inner(
+    merge_vector_auxiliary_files(
         object_store,
-        aux_paths,
+        &VectorMergeSource::single_store(object_store, aux_paths),
         target_dir,
         Some(row_filters),
         progress,
-        supports_non_transformed_read_ahead(object_store),
     )
     .await
 }
 
-async fn merge_partial_vector_auxiliary_files_inner(
-    object_store: &lance_io::object_store::ObjectStore,
-    aux_paths: &[object_store::path::Path],
-    target_dir: &object_store::path::Path,
+/// Merge auxiliary files from independent stores into the destination store.
+/// When provided, row filters correspond to the sources in input order.
+///
+/// ```
+/// # use lance_index::vector::distributed::index_merger::{VectorMergeSource, merge_vector_auxiliary_files};
+/// # use lance_io::object_store::ObjectStore;
+/// # use object_store::path::Path;
+/// # async fn example(store: &ObjectStore, sources: &[VectorMergeSource]) -> lance_core::Result<()> {
+/// merge_vector_auxiliary_files(store, sources, &Path::from("merged"), None,
+///     lance_index::progress::noop_progress()).await?;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn merge_vector_auxiliary_files(
+    object_store: &ObjectStore,
+    sources: &[VectorMergeSource],
+    target_dir: &Path,
     row_filters: Option<&[OldIndexDataFilter]>,
     progress: Arc<dyn IndexBuildProgress>,
-    allow_read_ahead: bool,
 ) -> Result<lance_table::format::IndexFile> {
-    merge_partial_vector_auxiliary_files_with_config(
+    let allow_read_ahead = sources
+        .iter()
+        .all(|s| supports_non_transformed_read_ahead(&s.store));
+    merge_sources_with_config(
         object_store,
-        aux_paths,
+        sources,
         target_dir,
         row_filters,
         progress,
@@ -1163,16 +1231,25 @@ async fn merge_partial_vector_auxiliary_files_inner(
     .await
 }
 
-async fn merge_partial_vector_auxiliary_files_with_config(
-    object_store: &lance_io::object_store::ObjectStore,
-    aux_paths: &[object_store::path::Path],
-    target_dir: &object_store::path::Path,
+async fn merge_sources_with_config(
+    object_store: &ObjectStore,
+    sources: &[VectorMergeSource],
+    target_dir: &Path,
     row_filters: Option<&[OldIndexDataFilter]>,
     progress: Arc<dyn IndexBuildProgress>,
     allow_read_ahead: bool,
     memory_config: MergeMemoryConfig,
 ) -> Result<lance_table::format::IndexFile> {
-    if aux_paths.is_empty() {
+    if let Some(filters) = row_filters
+        && sources.len() != filters.len()
+    {
+        return Err(Error::invalid_input(format!(
+            "Expected one row filter per auxiliary file, got {} files and {} filters",
+            sources.len(),
+            filters.len()
+        )));
+    }
+    if sources.is_empty() {
         return Err(Error::index(
             "No partial auxiliary files were selected for merge".to_string(),
         ));
@@ -1194,12 +1271,6 @@ async fn merge_partial_vector_auxiliary_files_with_config(
     // We'll delay creating the V2 writer until we know the vector schema (dim and quantizer type)
     let mut v2w_opt: Option<V2Writer> = None;
 
-    // We'll also need a scheduler to open readers efficiently
-    let sched = ScanScheduler::new(
-        Arc::new(object_store.clone()),
-        SchedulerConfig::max_bandwidth(object_store),
-    );
-
     // Track IVF partition count consistency and accumulate lengths per partition
     let mut nlist_opt: Option<usize> = None;
     let mut accumulated_lengths: Vec<u32> = Vec::new();
@@ -1210,16 +1281,15 @@ async fn merge_partial_vector_auxiliary_files_with_config(
     let mut shard_infos: Vec<ShardInfo> = Vec::new();
 
     progress
-        .stage_start(
-            "read_shard_metadata",
-            Some(aux_paths.len() as u64),
-            "shards",
-        )
+        .stage_start("read_shard_metadata", Some(sources.len() as u64), "shards")
         .await?;
 
     // Iterate over each shard auxiliary file and merge its metadata and collect lengths
-    for (idx, aux) in aux_paths.iter().enumerate() {
-        let fh = sched.open_file(aux, &CachedFileSize::unknown()).await?;
+    for (idx, source) in sources.iter().enumerate() {
+        let fh = source
+            .scheduler
+            .open_file(&source.aux_path, &CachedFileSize::unknown())
+            .await?;
         let reader = V2Reader::try_open(
             fh,
             None,
@@ -1229,10 +1299,6 @@ async fn merge_partial_vector_auxiliary_files_with_config(
         )
         .await?;
         let meta = reader.metadata();
-        let idx_path = aux
-            .parent()
-            .unwrap_or_default()
-            .join(crate::INDEX_FILE_NAME);
         let mut idx_reader: Option<V2Reader> = None;
         let mut idx_reader_checked = false;
 
@@ -1260,7 +1326,7 @@ async fn merge_partial_vector_auxiliary_files_with_config(
         if detected_index_type.is_none() {
             // Try to derive precise type from sibling partial index.idx metadata if available
             if !idx_reader_checked {
-                idx_reader = open_sibling_index_reader(object_store, &sched, &idx_path).await?;
+                idx_reader = source.open_index().await?;
                 idx_reader_checked = true;
             }
             if let Some(idx_reader) = idx_reader.as_ref()
@@ -1305,7 +1371,7 @@ async fn merge_partial_vector_auxiliary_files_with_config(
         let mut current_centroids = ivf_centroids_from_proto(&pb_ivf)?;
         if current_centroids.is_none() {
             if !idx_reader_checked {
-                idx_reader = open_sibling_index_reader(object_store, &sched, &idx_path).await?;
+                idx_reader = source.open_index().await?;
             }
             if let Some(idx_reader) = idx_reader.as_ref()
                 && let Some(index_ivf) = try_read_ivf_proto(idx_reader).await?
@@ -2591,9 +2657,9 @@ mod tests {
         .await
         .unwrap();
 
-        merge_partial_vector_auxiliary_files_inner(
+        merge_sources_with_config(
             &object_store,
-            &[aux0, aux1],
+            &VectorMergeSource::single_store(&object_store, &[aux0, aux1]),
             &index_dir,
             Some(&[
                 OldIndexDataFilter::Fragments {
@@ -2604,6 +2670,7 @@ mod tests {
             ]),
             Arc::new(RecordingProgress::default()),
             allow_read_ahead,
+            MergeMemoryConfig::from_env_and_cgroup(),
         )
         .await
         .unwrap();
@@ -4046,9 +4113,9 @@ mod tests {
 
         // 1. Reference merge: large window budget (all in-memory).
         let ref_dir = Path::from("index/pq_spill_test/out_ref");
-        merge_partial_vector_auxiliary_files_with_config(
+        merge_sources_with_config(
             &object_store,
-            &[aux_a.clone(), aux_b.clone()],
+            &VectorMergeSource::single_store(&object_store, &[aux_a.clone(), aux_b.clone()]),
             &ref_dir,
             Some(&filters),
             crate::progress::noop_progress(),
@@ -4070,9 +4137,9 @@ mod tests {
             max_shard_concurrency: 2,
             stream_readahead: 1,
         };
-        merge_partial_vector_auxiliary_files_with_config(
+        merge_sources_with_config(
             &object_store,
-            &[aux_a, aux_b],
+            &VectorMergeSource::single_store(&object_store, &[aux_a, aux_b]),
             &spill_dir,
             Some(&filters),
             crate::progress::noop_progress(),
@@ -4272,9 +4339,9 @@ mod tests {
 
         // Merge the same shard via BOTH in-memory windowed PQ merge and spill PQ merge.
         let mem_dir = Path::from("index/pq_null_rowid_test/out_mem");
-        merge_partial_vector_auxiliary_files_with_config(
+        merge_sources_with_config(
             &object_store,
-            std::slice::from_ref(&shard_aux),
+            &VectorMergeSource::single_store(&object_store, std::slice::from_ref(&shard_aux)),
             &mem_dir,
             None,
             crate::progress::noop_progress(),
@@ -4294,9 +4361,9 @@ mod tests {
             max_shard_concurrency: 1,
             stream_readahead: 1,
         };
-        merge_partial_vector_auxiliary_files_with_config(
+        merge_sources_with_config(
             &object_store,
-            std::slice::from_ref(&shard_aux),
+            &VectorMergeSource::single_store(&object_store, std::slice::from_ref(&shard_aux)),
             &spill_dir,
             None,
             crate::progress::noop_progress(),
@@ -4490,9 +4557,9 @@ mod tests {
             ),
         ] {
             let out_dir = Path::from(format!("index/flat_bounded_test/out_{label}"));
-            merge_partial_vector_auxiliary_files_with_config(
+            merge_sources_with_config(
                 &object_store,
-                std::slice::from_ref(&shard_aux),
+                &VectorMergeSource::single_store(&object_store, std::slice::from_ref(&shard_aux)),
                 &out_dir,
                 row_filters,
                 crate::progress::noop_progress(),

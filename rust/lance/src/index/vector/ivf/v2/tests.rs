@@ -5216,6 +5216,196 @@ async fn test_distributed_vector_build_supports_hnsw_variants() {
     assert!(result.num_rows() > 0);
 }
 
+#[derive(Debug)]
+enum CloneMergeCase {
+    Inherited,
+    Mixed,
+    RetiredFragment,
+    DelayedCommit,
+    PendingOverlay,
+}
+
+#[rstest]
+#[case::inherited(CloneMergeCase::Inherited)]
+#[case::mixed(CloneMergeCase::Mixed)]
+#[case::retired_fragment(CloneMergeCase::RetiredFragment)]
+#[case::delayed_commit(CloneMergeCase::DelayedCommit)]
+#[case::pending_overlay(CloneMergeCase::PendingOverlay)]
+#[tokio::test]
+async fn test_merge_existing_shallow_clone_segments(#[case] case: CloneMergeCase) {
+    let mixed = matches!(case, CloneMergeCase::Mixed | CloneMergeCase::DelayedCommit);
+    let source_dir = TempStrDir::default();
+    let clone_dir = TempStrDir::default();
+    let source_uri = format!("file-object-store://{}", source_dir.as_str());
+    let mut source = write_small_vector_dataset(&source_uri).await;
+    let centroids =
+        FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.; 16]), 16).unwrap();
+    let params = VectorIndexParams::with_ivf_flat_params(
+        DistanceType::L2,
+        IvfBuildParams::try_with_centroids(1, Arc::new(centroids)).unwrap(),
+    );
+    let mut segments = vec![build_vector_segment(&mut source, &params, vec![0, 1]).await];
+    if !mixed {
+        segments.push(build_vector_segment(&mut source, &params, vec![2, 3]).await);
+    }
+    source
+        .commit_existing_index_segments("shared", "vector", segments)
+        .await
+        .unwrap();
+    for segment in source.load_indices_by_name("shared").await.unwrap() {
+        let receipt = source
+            .indices_dir()
+            .join(segment.uuid.to_string())
+            .join(crate::index::provenance::STAGED_COVERAGE_FILE);
+        source
+            .table_state
+            .object_store
+            .delete(&receipt)
+            .await
+            .unwrap();
+    }
+    let source_files = || {
+        std::fs::read_dir(format!("{}/_indices", source_dir.as_str()))
+            .unwrap()
+            .flat_map(|dir| std::fs::read_dir(dir.unwrap().path()).unwrap())
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let bytes = std::fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect::<HashMap<_, _>>()
+    };
+    let before = source_files();
+    let tracker = Arc::new(lance_io::utils::tracking_store::IOTracker::default());
+    source
+        .shallow_clone(clone_dir.as_str(), source.version_id(), None)
+        .await
+        .unwrap();
+    let mut cloned = crate::DatasetBuilder::from_uri(clone_dir.as_str())
+        .with_base_store_params(
+            &source_uri,
+            ObjectStoreParams {
+                object_store_wrapper: Some(tracker.clone()),
+                ..Default::default()
+            },
+        )
+        .load()
+        .await
+        .unwrap();
+    let mut inputs = cloned.load_indices_by_name("shared").await.unwrap();
+    assert!(inputs.iter().all(|s| s.base_id.is_some()));
+    if mixed {
+        inputs.push(build_vector_segment(&mut cloned, &params, vec![2, 3]).await);
+    }
+    if matches!(case, CloneMergeCase::PendingOverlay) {
+        use crate::dataset::transaction::{Operation, Transaction};
+        use crate::dataset::write::CommitBuilder;
+
+        let field = cloned.schema().field("vector").unwrap().id;
+        let mut writer = cloned
+            .get_fragment(0)
+            .unwrap()
+            .write_overlay(&cloned.schema().project_by_ids(&[field], true))
+            .await
+            .unwrap();
+        let values =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.; 16]), 16).unwrap();
+        let batch = RecordBatch::try_from_iter_with_nullable([
+            (
+                lance_core::ROW_ADDR,
+                Arc::new(UInt64Array::from(vec![0u64])) as ArrayRef,
+                true,
+            ),
+            ("vector", Arc::new(values) as ArrayRef, true),
+        ])
+        .unwrap();
+        writer.write_batch(&batch).await.unwrap();
+        let group = writer.finish().await.unwrap().unwrap();
+        let updated = CommitBuilder::new(Arc::new(cloned.clone()))
+            .execute(Transaction::new_from_version(
+                cloned.version_id(),
+                Operation::DataOverlay {
+                    groups: vec![group],
+                },
+            ))
+            .await
+            .unwrap();
+        let error = updated
+            .merge_existing_index_segments(inputs)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("unavailable source version"),
+            "{error}"
+        );
+        assert_eq!(source_files(), before);
+        return;
+    }
+    if matches!(case, CloneMergeCase::RetiredFragment) {
+        cloned.delete("id < 64").await.unwrap();
+    }
+    let _ = tracker.incremental_stats();
+    let merged = cloned.merge_existing_index_segments(inputs).await.unwrap();
+    let requests = tracker.incremental_stats().requests;
+    for name in [INDEX_AUXILIARY_FILE_NAME, lance_index::INDEX_FILE_NAME] {
+        assert!(requests.iter().any(|r| r.path.filename() == Some(name)));
+    }
+    assert_eq!(merged.base_id, None);
+    assert_eq!(merged.dataset_version, cloned.version_id());
+    let receipt = cloned
+        .indices_dir()
+        .join(merged.uuid.to_string())
+        .join(crate::index::provenance::STAGED_COVERAGE_FILE);
+    assert!(
+        !cloned
+            .table_state
+            .object_store
+            .exists(&receipt)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        merged.fragment_bitmap.as_ref(),
+        Some(cloned.fragment_bitmap().as_ref())
+    );
+    let merged_uuid = merged.uuid;
+    let mut cloned = Dataset::open(clone_dir.as_str()).await.unwrap();
+    if matches!(case, CloneMergeCase::DelayedCommit) {
+        cloned.delete("id = 0").await.unwrap();
+    }
+    cloned
+        .commit_existing_index_segments("shared", "vector", vec![merged])
+        .await
+        .unwrap();
+    let committed = crate::index::loading::load_all_indices_by_name(&cloned, "shared")
+        .await
+        .unwrap();
+    assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0].uuid, merged_uuid);
+    assert_eq!(
+        committed[0].fragment_bitmap.as_ref(),
+        Some(cloned.fragment_bitmap().as_ref())
+    );
+    assert_eq!(source_files(), before);
+    let query = Float32Array::from(vec![0.2; 16]);
+    let mut scan = cloned.scan();
+    scan.nearest("vector", &query, 256).unwrap().fast_search();
+    let result = scan.try_into_batch().await.unwrap();
+    let mut exact = cloned.scan();
+    exact
+        .nearest("vector", &query, 256)
+        .unwrap()
+        .use_index(false);
+    let expected = exact.try_into_batch().await.unwrap();
+    let rows = match case {
+        CloneMergeCase::DelayedCommit => 255,
+        CloneMergeCase::RetiredFragment => 192,
+        _ => 256,
+    };
+    assert_eq!(result.num_rows(), rows);
+    assert_eq!(result["id"].to_data(), expected["id"].to_data());
+}
+
 /// `rotation_type` only applies to IVF_HNSW_RQ.
 #[rstest]
 #[case::flat("IVF_HNSW_FLAT", RQRotationType::Fast)]
@@ -5436,8 +5626,7 @@ async fn test_merge_segments_reports_progress() {
 
     let progress = Arc::new(RecordingProgress::default());
     let merged_segment = crate::index::vector::ivf::merge_segments_with_progress(
-        dataset.table_state.object_store.as_ref(),
-        &dataset.indices_dir(),
+        &dataset,
         segments,
         progress.clone(),
     )
