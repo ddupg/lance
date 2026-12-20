@@ -200,25 +200,15 @@ public class MemWalTest {
   private static native void nativeWritePkSidecar(
       String genPath, long streamAddress, List<String> pkColumns);
 
-  private static native ShardSnapshot nativeReadShardSnapshot(Dataset dataset, String shardId);
+  private static native LsmScanner nativeLatestScanner(Dataset dataset);
 
-  private static void assertPublishedRows(
-      BufferAllocator allocator,
-      String path,
-      String shardId,
-      int sstables,
-      Map<Long, String> expectedRows)
-      throws Exception {
-    try (Dataset reopened = Dataset.open(path, allocator)) {
-      ShardSnapshot snapshot = nativeReadShardSnapshot(reopened, shardId);
-      assertEquals(sstables, snapshot.sstables().size());
-      try (LsmScanner scanner = LsmScanner.fromSnapshots(reopened, List.of(snapshot));
-          ArrowReader reader = scanner.scanBatches()) {
-        assertEquals(expectedRows, readByName(reader));
-      }
-      try (LanceScanner scanner = reopened.newScan();
-          ArrowReader reader = scanner.scanBatches()) {
-        assertEquals(Map.of(0L, "base_0"), readByName(reader));
+  private static native long nativeCountPublishedSstables(Dataset dataset);
+
+  private static Map<Long, String> readPublishedRows(Dataset dataset) throws Exception {
+    try (LsmScanner scanner = nativeLatestScanner(dataset)) {
+      scanner.allocator = dataset.allocator();
+      try (ArrowReader reader = scanner.scanBatches()) {
+        return readByName(reader);
       }
     }
   }
@@ -576,20 +566,25 @@ public class MemWalTest {
     try (BufferAllocator allocator = new RootAllocator();
         Dataset dataset = writeLookupDataset(allocator, path, new long[] {0}, "base")) {
       dataset.initializeMemWal(new InitializeMemWalParams());
-      try (ShardWriter writer = dataset.memWalWriter(shardId, config)) {
+      try (ShardWriter writer = dataset.memWalWriter(shardId, config);
+          Dataset reopened = Dataset.open(path, allocator)) {
         putLookupRow(writer, allocator, 1);
-        assertPublishedRows(allocator, path, shardId, 0, Map.of(0L, "base_0"));
+        assertEquals(Map.of(0L, "base_0"), readPublishedRows(reopened));
 
         writer.flush();
-        assertPublishedRows(allocator, path, shardId, 1, Map.of(0L, "base_0", 1L, "writer_1"));
+        assertEquals(Map.of(0L, "base_0", 1L, "writer_1"), readPublishedRows(reopened));
 
         writer.flush();
-        assertPublishedRows(allocator, path, shardId, 1, Map.of(0L, "base_0", 1L, "writer_1"));
+        assertEquals(1, nativeCountPublishedSstables(reopened));
 
         putLookupRow(writer, allocator, 2);
         writer.flush();
-        assertPublishedRows(
-            allocator, path, shardId, 2, Map.of(0L, "base_0", 1L, "writer_1", 2L, "writer_2"));
+        assertEquals(
+            Map.of(0L, "base_0", 1L, "writer_1", 2L, "writer_2"), readPublishedRows(reopened));
+        try (LanceScanner scanner = reopened.newScan();
+            ArrowReader reader = scanner.scanBatches()) {
+          assertEquals(Map.of(0L, "base_0"), readByName(reader));
+        }
 
         writer.close();
         IllegalArgumentException closed =

@@ -45,7 +45,7 @@ use crate::arrow_compat::{
     reject_java_narrow_decimals, reject_java_narrow_decimals_in_type, widen_reader_for_java,
     widen_stream_for_java, widened_schema,
 };
-use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
+use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET, clone_dataset};
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
 use crate::traits::{
@@ -246,58 +246,37 @@ fn inner_write_pk_sidecar(
     Ok(())
 }
 
-/// Test support: read a published snapshot without using the shard writer.
+/// Test support: open an independent scanner over published SSTables.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lance_memwal_MemWalTest_nativeReadShardSnapshot<'local>(
+pub extern "system" fn Java_org_lance_memwal_MemWalTest_nativeLatestScanner<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     dataset: JObject<'local>,
-    shard_id: JString<'local>,
 ) -> JObject<'local> {
-    ok_or_throw!(env, read_test_shard_snapshot(&mut env, dataset, shard_id))
+    let dataset = ok_or_throw!(env, clone_dataset(&mut env, &dataset));
+    let scanner = ok_or_throw!(
+        env,
+        block_on(LsmScanner::latest(Arc::new(dataset.inner))).map_err(Error::from)
+    );
+    ok_or_throw!(env, attach_lsm_scanner(&mut env, scanner))
 }
 
-fn read_test_shard_snapshot<'local>(
-    env: &mut JNIEnv<'local>,
-    dataset: JObject<'local>,
-    shard_id: JString<'local>,
-) -> Result<JObject<'local>> {
-    let shard_id_str: String = env.get_string(&shard_id)?.into();
-    let uuid = parse_uuid(&shard_id_str)?;
-    let dataset = {
-        let guard =
-            unsafe { env.get_rust_field::<_, _, BlockingDataset>(&dataset, NATIVE_DATASET) }?;
-        guard.inner.clone()
-    };
-    let snapshot = block_on(dataset.mem_wal_shard_snapshot(uuid))?
-        .ok_or_else(|| Error::input_error(format!("Shard {uuid} has no manifest")))?;
-    let java_snapshot = env.new_object(
-        "org/lance/memwal/ShardSnapshot",
-        "(Ljava/lang/String;)V",
-        &[(&shard_id).into()],
-    )?;
-    env.call_method(
-        &java_snapshot,
-        "withSpecId",
-        "(I)Lorg/lance/memwal/ShardSnapshot;",
-        &[(snapshot.spec_id as jint).into()],
-    )?;
-    env.call_method(
-        &java_snapshot,
-        "withCurrentGeneration",
-        "(J)Lorg/lance/memwal/ShardSnapshot;",
-        &[(snapshot.current_generation as jlong).into()],
-    )?;
-    for sstable in snapshot.sstables {
-        let path = env.new_string(sstable.path)?;
-        env.call_method(
-            &java_snapshot,
-            "withSsTable",
-            "(JLjava/lang/String;)Lorg/lance/memwal/ShardSnapshot;",
-            &[(sstable.generation as jlong).into(), (&path).into()],
-        )?;
-    }
-    Ok(java_snapshot)
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_memwal_MemWalTest_nativeCountPublishedSstables(
+    mut env: JNIEnv,
+    _class: JClass,
+    dataset: JObject,
+) -> jlong {
+    let dataset = ok_or_throw_with_return!(env, clone_dataset(&mut env, &dataset), 0);
+    let snapshots = ok_or_throw_with_return!(
+        env,
+        block_on(dataset.inner.mem_wal_shard_snapshots()).map_err(Error::from),
+        0
+    );
+    snapshots
+        .iter()
+        .map(|shard| shard.sstables.len() as jlong)
+        .sum()
 }
 
 #[unsafe(no_mangle)]
